@@ -1,0 +1,618 @@
+version: '3.8'
+
+services:
+  # ============ DATABASES ============
+  postgres:
+    image: postgres:15-alpine
+    container_name: loadlink-postgres
+    environment:
+      POSTGRES_USER: loadlink
+      POSTGRES_PASSWORD: loadlink123
+      POSTGRES_DB: loadlink
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loadlink -d loadlink"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - loadlink-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: loadlink-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - loadlink-network
+
+  elasticsearch:
+    image: elasticsearch:8.11.0
+    container_name: loadlink-elastic
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - elastic_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9200/_cluster/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - loadlink-network
+
+  # ============ MESSAGE BROKER ============
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: loadlink-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD", "echo", "ruok", "|", "nc", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - loadlink-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: loadlink-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - loadlink-network
+
+  # ============ STORAGE ============
+  minio:
+    image: minio/minio:latest
+    container_name: loadlink-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: loadlink
+      MINIO_ROOT_PASSWORD: loadlink123
+      MINIO_DEFAULT_BUCKETS: loadlink-documents
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - loadlink-network
+
+  # ============ JAVA SERVICES ============
+  user-service:
+    build:
+      context: ./src/java-services/user-service
+      dockerfile: Dockerfile
+    container_name: loadlink-user-service
+    ports:
+      - "8081:8081"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  payment-service:
+    build:
+      context: ./src/java-services/payment-service
+      dockerfile: Dockerfile
+    container_name: loadlink-payment-service
+    ports:
+      - "8082:8082"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - PAYSTACK_SECRET_KEY=${PAYSTACK_SECRET_KEY}
+      - PAYSTACK_PUBLIC_KEY=${PAYSTACK_PUBLIC_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  booking-service:
+    build:
+      context: ./src/java-services/booking-service
+      dockerfile: Dockerfile
+    container_name: loadlink-booking-service
+    ports:
+      - "8083:8083"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  vehicle-service:
+    build:
+      context: ./src/java-services/vehicle-service
+      dockerfile: Dockerfile
+    container_name: loadlink-vehicle-service
+    ports:
+      - "8084:8084"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=loadlink
+      - MINIO_SECRET_KEY=loadlink123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  notification-service:
+    build:
+      context: ./src/java-services/notification-service
+      dockerfile: Dockerfile
+    container_name: loadlink-notification-service
+    ports:
+      - "8085:8085"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN}
+      - TWILIO_PHONE_NUMBER=${TWILIO_PHONE_NUMBER}
+      - SENDGRID_API_KEY=${SENDGRID_API_KEY}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  admin-service:
+    build:
+      context: ./src/java-services/admin-service
+      dockerfile: Dockerfile
+    container_name: loadlink-admin-service
+    ports:
+      - "8086:8086"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  review-service:
+    build:
+      context: ./src/java-services/review-service
+      dockerfile: Dockerfile
+    container_name: loadlink-review-service
+    ports:
+      - "8087:8087"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  document-service:
+    build:
+      context: ./src/java-services/document-service
+      dockerfile: Dockerfile
+    container_name: loadlink-document-service
+    ports:
+      - "8088:8088"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=loadlink
+      - MINIO_SECRET_KEY=loadlink123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  api-gateway:
+    build:
+      context: ./src/java-services/api-gateway
+      dockerfile: Dockerfile
+    container_name: loadlink-api-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET}
+    depends_on:
+      - user-service
+      - payment-service
+      - booking-service
+      - vehicle-service
+    networks:
+      - loadlink-network
+
+  # ============ PYTHON SERVICES ============
+  matching-service:
+    build:
+      context: ./src/python-services/matching-service
+      dockerfile: Dockerfile
+    container_name: loadlink-matching-service
+    ports:
+      - "8001:8001"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  pricing-service:
+    build:
+      context: ./src/python-services/pricing-service
+      dockerfile: Dockerfile
+    container_name: loadlink-pricing-service
+    ports:
+      - "8002:8002"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  tracking-service:
+    build:
+      context: ./src/python-services/tracking-service
+      dockerfile: Dockerfile
+    container_name: loadlink-tracking-service
+    ports:
+      - "8003:8003"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  analytics-service:
+    build:
+      context: ./src/python-services/analytics-service
+      dockerfile: Dockerfile
+    container_name: loadlink-analytics-service
+    ports:
+      - "8004:8004"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+      - ELASTICSEARCH_HOST=elasticsearch
+      - ELASTICSEARCH_PORT=9200
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  fraud-service:
+    build:
+      context: ./src/python-services/fraud-service
+      dockerfile: Dockerfile
+    container_name: loadlink-fraud-service
+    ports:
+      - "8005:8005"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=loadlink
+      - DB_USER=loadlink
+      - DB_PASSWORD=loadlink123
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  search-service:
+    build:
+      context: ./src/python-services/search-service
+      dockerfile: Dockerfile
+    container_name: loadlink-search-service
+    ports:
+      - "8006:8006"
+    environment:
+      - ELASTICSEARCH_HOST=elasticsearch
+      - ELASTICSEARCH_PORT=9200
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  route-optimizer:
+    build:
+      context: ./src/python-services/route-optimizer
+      dockerfile: Dockerfile
+    container_name: loadlink-route-optimizer
+    ports:
+      - "8007:8007"
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - loadlink-network
+
+  # ============ MONITORING ============
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: loadlink-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - loadlink-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: loadlink-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    depends_on:
+      - prometheus
+    networks:
+      - loadlink-network
+
+  # ============ ADMIN TOOLS ============
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: loadlink-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@loadlink.com
+      PGADMIN_DEFAULT_PASSWORD: admin123
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - loadlink-network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: loadlink-kafka-ui
+    ports:
+      - "8089:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:29092
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper:2181
+    depends_on:
+      - kafka
+    networks:
+      - loadlink-network
+
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: loadlink-redis-commander
+    ports:
+      - "8081:8081"
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    depends_on:
+      - redis
+    networks:
+      - loadlink-network
+
+  elasticvue:
+    image: cars10/elasticvue:latest
+    container_name: loadlink-elasticvue
+    ports:
+      - "8090:8080"
+    depends_on:
+      - elasticsearch
+    networks:
+      - loadlink-network
+
+# ============ NETWORKS ============
+networks:
+  loadlink-network:
+    driver: bridge
+
+# ============ VOLUMES ============
+volumes:
+  postgres_data:
+  redis_data:
+  elastic_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+  pgadmin_data:
